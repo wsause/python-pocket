@@ -146,7 +146,8 @@ _mpl_patched = False
 
 def _mpl_send(fig):
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight",
+                facecolor="white", transparent=False)
     _post(type="img", data=base64.b64encode(buf.getvalue()).decode("ascii"))
 
 
@@ -170,6 +171,9 @@ def _mpl_prepare():
             return
     try:
         import matplotlib
+        # Pyodide's matplotlib ships settings for its browser backend; reset to
+        # matplotlib's standard look so text renders the same as on a desktop.
+        matplotlib.rcdefaults()
         matplotlib.use("Agg", force=True)
         import matplotlib.pyplot as plt
         import matplotlib.figure as mfig
