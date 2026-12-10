@@ -96,6 +96,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 
 .badge { font-style: normal; font-family: var(--font-ui); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; vertical-align: middle; margin-left: 4px; }
 .plot { display: block; white-space: normal; width: 100%; height: 380px; margin: 8px 0; background: #ffffff; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.plot-img { height: auto; max-width: 100%; width: auto; }
 .plot-missing { height: auto; padding: 10px 12px; color: var(--err); font-family: var(--font-ui); background: var(--panel); }
 footer { font-size: 0.8rem; color: var(--muted); }
 </style>
@@ -135,6 +136,54 @@ footer { font-size: 0.8rem; color: var(--muted); }
 const PYODIDE_VERSIONS = ['0.27.7', '0.27.5', '0.26.4'];  // first one that downloads wins
 const PLOTLY_PACKAGE = 'plotly==5.24.1';                  // matches plotly.js 2.35 on the page
 const BRIDGE = "# Pocket Python (pandas edition) - runs inside Pyodide in a Web Worker.\n# Talks to the page by posting JSON strings with js.postMessage.\nimport sys, json, builtins, traceback, linecache, random\nimport js\n\nTIME_LIMIT = 5  # seconds; enforced by the page, which restarts this worker\n\n\ndef _post(**msg):\n    js.postMessage(json.dumps(msg))\n\n\nclass _Stream:\n    def __init__(self, kind):\n        self.kind = kind\n\n    def write(self, text):\n        text = str(text)\n        if text:\n            _post(type=\"out\", kind=self.kind, text=text)\n        return len(text)\n\n    def flush(self):\n        pass\n\n    def isatty(self):\n        return False\n\n\nsys.stdout = _Stream(\"out\")\nsys.stderr = _Stream(\"err\")\n\n\n# ---------- input(): stop, ask the page, replay with the answers ----------\nclass _NeedInput(BaseException):\n    \"\"\"Raised when the program asks for input the user hasn't typed yet.\"\"\"\n\n\n_answers = []\n\n\ndef _halt_tracer(frame, event, arg):\n    # Once a stop is pending, every new line of the student's code raises again,\n    # so a bare `except:` can't swallow the pause and keep looping.\n    if frame.f_code.co_filename != \"main.py\":\n        return None\n    if event == \"line\":\n        raise _NeedInput()\n    return _halt_tracer\n\n\ndef _halt():\n    sys.settrace(_halt_tracer)\n    f = sys._getframe(1)\n    while f is not None:\n        if f.f_code.co_filename == \"main.py\":\n            f.f_trace = _halt_tracer\n            f.f_trace_lines = True\n        f = f.f_back\n\n\ndef _input(prompt=\"\"):\n    if prompt:\n        sys.stdout.write(str(prompt))\n    if not _answers:\n        _halt()\n        raise _NeedInput()\n    line = _answers.pop(0)\n    _post(type=\"out\", kind=\"in\", text=line + \"\\n\")\n    return line\n\n\n# ---------- time.sleep: keep it from stalling the 5-second clock for long ----------\nimport time as _time\n_real_sleep = _time.sleep\n\n\ndef _sleep(seconds=0):\n    # Output can't appear mid-run anyway in many cases, so cap pauses at 0.1 s each.\n    _real_sleep(min(max(float(seconds), 0.0), 0.1))\n\n\n_time.sleep = _sleep\n\n\n# ---------- Plotly: fig.show() draws in the output panel ----------\ndef _patch_plotly():\n    try:\n        import plotly.io as pio\n        import plotly.basedatatypes as bdt\n    except Exception:\n        return\n\n    def _send(fig):\n        _post(type=\"plot\", fig=pio.to_json(fig, validate=False))\n\n    bdt.BaseFigure.show = lambda self, *a, **k: _send(self)\n    pio.show = lambda fig, *a, **k: _send(fig)\n\n\n_patch_plotly()\n\n\n# ---------- short tracebacks: only the student's lines and the final error ----------\ndef _print_error(etype, err, tb):\n    try:\n        te = traceback.TracebackException(etype, err, tb)\n        te.__cause__ = None\n        te.__context__ = None\n        te.__suppress_context__ = True\n        te.stack = traceback.StackSummary.from_list(\n            [f for f in te.stack if f.filename == \"main.py\"])\n        sys.stderr.write(\"\".join(te.format()))\n    except Exception:\n        traceback.print_exception(etype, err, tb)\n\n\n# ---------- run one program ----------\ndef run(src, answers, seed):\n    global _answers\n    _answers = [str(a) for a in answers]\n    sys.settrace(None)\n    builtins.input = _input\n    random.seed(seed)\n    try:\n        import numpy\n        numpy.random.seed(int(seed) % (2 ** 32))\n    except Exception:\n        pass\n    linecache.cache[\"main.py\"] = (len(src), None, src.splitlines(True), \"main.py\")\n    ns = {\"__name__\": \"__main__\", \"__builtins__\": builtins}\n    state = \"done\"\n    try:\n        code = compile(src, \"main.py\", \"exec\")\n        _post(type=\"started\")\n        exec(code, ns)\n    except _NeedInput:\n        state = \"input\"\n    except SystemExit:\n        pass\n    except BaseException:\n        state = \"error\"\n        _print_error(*sys.exc_info())\n    finally:\n        sys.settrace(None)\n        for f in (sys.stdout, sys.stderr):\n            f.flush()\n    return state\n";
+// matplotlib can't draw on the page from a worker (its Pyodide backend needs js.document),
+// so force the Agg backend and send each figure to the page as a PNG instead.
+const MPL_BRIDGE = `
+import os, io, base64, sys
+os.environ["MPLBACKEND"] = "Agg"
+_mpl_patched = False
+
+
+def _mpl_send(fig):
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
+    _post(type="img", data=base64.b64encode(buf.getvalue()).decode("ascii"))
+
+
+def _mpl_flush():
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is None:
+        return
+    for num in plt.get_fignums():
+        _mpl_send(plt.figure(num))
+    plt.close("all")
+
+
+def _mpl_prepare():
+    global _mpl_patched
+    if "matplotlib" not in sys.modules:
+        try:
+            import importlib.util
+            if importlib.util.find_spec("matplotlib") is None:
+                return
+        except Exception:
+            return
+    try:
+        import matplotlib
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt
+        import matplotlib.figure as mfig
+    except Exception:
+        return
+    plt.close("all")
+    if not _mpl_patched:
+        plt.show = lambda *a, **k: _mpl_flush()
+        mfig.Figure.show = lambda self, *a, **k: _mpl_send(self)
+        _mpl_patched = True
+`;
+// pandas' df.plot() / df.hist() use matplotlib without an import line, so load it for those too.
+const NEEDS_MPL = /\bmatplotlib\b|\.plot\b|\.hist\s*\(|\.boxplot\s*\(/;
+
 let py = null;
 const quiet = { messageCallback: () => {}, errorCallback: () => {} };
 
@@ -156,6 +205,7 @@ async function boot() {
     postMessage({ type: 'warn', text: 'Plotly could not be loaded: ' + e.message });
   }
   py.runPython(BRIDGE);
+  py.runPython(MPL_BRIDGE);
   postMessage({ type: 'ready', version: py.version });
 }
 
@@ -164,9 +214,12 @@ self.onmessage = async (e) => {
   if (!m || m.type !== 'run' || !py) return;
   // Fetch any other packages the program imports (for example matplotlib or scipy).
   try { await py.loadPackagesFromImports(m.src, quiet); } catch (err) { /* the import error will show when it runs */ }
+  if (NEEDS_MPL.test(m.src)) { try { await py.loadPackage('matplotlib', quiet); } catch (err) { /* shows when it runs */ } }
   let state = 'error';
   try {
+    py.globals.get('_mpl_prepare')();   // before run(), so matplotlib's slow first import doesn't use up the 5 seconds
     state = py.globals.get('run')(m.src, m.answers, m.seed);
+    if (state !== 'input') py.globals.get('_mpl_flush')();   // figures drawn without plt.show(), as in Jupyter
   } catch (err) {
     postMessage({ type: 'out', kind: 'err', text: String(err && err.message || err) + '\n' });
   }
@@ -294,6 +347,15 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
     }
   }
 
+  function renderImage(b64) {
+    const img = document.createElement('img');
+    img.className = 'plot plot-img';
+    img.alt = 'Chart from your program';
+    img.src = 'data:image/png;base64,' + b64;
+    img.onload = () => { out.scrollTop = out.scrollHeight; };
+    out.append(img);
+  }
+
   function setBusy(text) { status.className = 'busy'; status.textContent = text; }
   function setReady() { ready = true; runBtn.disabled = false; status.className = 'ready'; status.textContent = 'Python ready'; }
   function setFail(text) {
@@ -325,6 +387,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
       case 'started': t0 = performance.now(); clearTimeout(timer); timer = setTimeout(onTimeout, LIMIT * 1000); break;
       case 'out': maybeClear(); pyEmit(m.text, m.kind); break;
       case 'plot': maybeClear(); renderPlot(m.fig); break;
+      case 'img': maybeClear(); renderImage(m.data); break;
       case 'done': clearTimeout(timer); maybeClear(); finish(m.state); break;
     }
   }
