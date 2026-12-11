@@ -99,6 +99,25 @@ main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1
 .plot-img { height: auto; max-width: 100%; width: auto; }
 .plot-missing { height: auto; padding: 10px 12px; color: var(--err); font-family: var(--font-ui); background: var(--panel); }
 footer { font-size: 0.8rem; color: var(--muted); }
+
+/* Editor tabs: main.py plus any files opened from the Files panel */
+.tabs { display: flex; gap: 2px; min-width: 0; overflow-x: auto; margin: -8px 0 -9px -12px; align-self: stretch; }
+.tab { display: inline-flex; align-items: center; gap: 2px; border-bottom: 2px solid transparent; }
+.tab button { border: none; border-radius: 0; background: none; padding: 8px 10px; font-family: var(--font-code); font-size: 0.8rem; text-transform: none; letter-spacing: 0; color: var(--muted); white-space: nowrap; }
+.tab button.close { padding: 8px 8px 8px 0; font-family: var(--font-ui); }
+.tab.active { border-bottom-color: var(--accent); }
+.tab.active button { color: var(--ink); font-weight: 600; }
+.pane-head small#cursor { white-space: nowrap; padding-left: 10px; }
+
+/* Files panel: uploads and files the program writes */
+.right { gap: 12px; }
+#files-pane { flex: none; max-height: 34%; }
+#file-list { list-style: none; margin: 0; padding: 4px 0; overflow: auto; font-size: 0.88rem; }
+#file-list li { display: flex; align-items: center; gap: 8px; padding: 4px 12px; }
+#file-list .fname { font-family: var(--font-code); font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#file-list .fsize { color: var(--muted); font-size: 0.78rem; margin-right: auto; white-space: nowrap; }
+#file-list .empty { color: var(--muted); }
+#file-list a { color: var(--accent); font-size: 0.8rem; text-decoration: none; padding: 2px 4px; }
 </style>
 
 <header>
@@ -110,7 +129,7 @@ footer { font-size: 0.8rem; color: var(--muted); }
 
 <main>
   <section class="pane" aria-label="Editor">
-    <div class="pane-head">main.py <small id="cursor">Ln 1, Col 1</small></div>
+    <div class="pane-head"><div class="tabs" id="tabs" role="tablist" aria-label="Open files"></div><small id="cursor">Ln 1, Col 1</small></div>
     <div class="editor" id="editor">
       <div class="gutter" id="gutter" aria-hidden="true">1</div>
       <div class="code-wrap">
@@ -125,9 +144,14 @@ footer { font-size: 0.8rem; color: var(--muted); }
       <div class="pane-head">Output <small id="timing"></small></div>
       <pre id="out"><span class="placeholder">Press Run to see your program's output here.</span></pre>
     </section>
+    <section class="pane" id="files-pane" aria-label="Files">
+      <div class="pane-head">Files <span><button type="button" class="link-btn" id="new-file">New file…</button> <button type="button" class="link-btn" id="upload">Upload…</button></span></div>
+      <input type="file" id="file-input" multiple hidden>
+      <ul id="file-list"></ul>
+    </section>
   </div>
 </main>
-<footer>Runs Python 3 with pandas and Plotly in your browser (Pyodide). The first load downloads about 30&nbsp;MB and can take 10–20 seconds; after that it is cached. Programs stop after 5 seconds. When your program calls input(), type in the Output panel and press Enter.</footer>
+<footer>Runs Python 3 with pandas and Plotly in your browser (Pyodide). The first load downloads about 30&nbsp;MB and can take 10–20 seconds; after that it is cached. Programs stop after 5 seconds. When your program calls input(), type in the Output panel and press Enter. Upload files to import your own modules or open() data files; files your program writes appear under Files.</footer>
 
 <script type="text/js-worker" id="worker-src">
 // Pocket Python (pandas edition) - Web Worker that hosts Pyodide.
@@ -139,15 +163,30 @@ const BRIDGE = "# Pocket Python (pandas edition) - runs inside Pyodide in a Web 
 // matplotlib can't draw on the page from a worker (its Pyodide backend needs js.document),
 // so force the Agg backend and send each figure to the page as a PNG instead.
 const MPL_BRIDGE = `
+def _files_prepare(work):
+    import os, sys, importlib
+    os.chdir(work)
+    if work not in sys.path:
+        sys.path.insert(0, work)
+    for name, mod in list(sys.modules.items()):
+        f = getattr(mod, "__file__", None) or ""
+        if f.startswith(work + "/"):
+            del sys.modules[name]
+    importlib.invalidate_caches()
+
 import os, io, base64, sys
 os.environ["MPLBACKEND"] = "Agg"
 _mpl_patched = False
 
 
 def _mpl_send(fig):
+    # SVG with text kept as text: the browser draws the title and labels with its
+    # own fonts, so they don't depend on Pyodide's font rendering.
+    import matplotlib
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight",
-                facecolor="white", transparent=False)
+    with matplotlib.rc_context({"svg.fonttype": "none"}):
+        fig.savefig(buf, format="svg", bbox_inches="tight",
+                    facecolor="white", transparent=False)
     _post(type="img", data=base64.b64encode(buf.getvalue()).decode("ascii"))
 
 
@@ -189,6 +228,29 @@ def _mpl_prepare():
 const NEEDS_MPL = /\bmatplotlib\b|\.plot\b|\.hist\s*\(|\.boxplot\s*\(/;
 
 let py = null;
+
+// Helper modules students import by name (for example stats.py from the textbook).
+// List them in lib/modules.json next to this page and put the files in lib/.
+async function loadTextbookModules() {
+  const base = self.PAGE_BASE || '';
+  let names = [];
+  try {
+    const r = await fetch(base + 'lib/modules.json', { cache: 'no-cache' });
+    if (!r.ok) return;
+    names = await r.json();
+  } catch (e) { return; }
+  const dir = '/pocket_modules';
+  py.FS.mkdirTree(dir);
+  for (const name of names) {
+    if (!/^[A-Za-z_][\w]*\.py$/.test(name)) continue;
+    try {
+      const r = await fetch(base + 'lib/' + name, { cache: 'no-cache' });
+      if (!r.ok) { postMessage({ type: 'warn', text: 'Could not load lib/' + name }); continue; }
+      py.FS.writeFile(dir + '/' + name, await r.text());
+    } catch (e) { postMessage({ type: 'warn', text: 'Could not load lib/' + name }); }
+  }
+  py.runPython(`import sys\nif "${dir}" not in sys.path: sys.path.insert(0, "${dir}")`);
+}
 const quiet = { messageCallback: () => {}, errorCallback: () => {} };
 
 async function boot() {
@@ -210,7 +272,34 @@ async function boot() {
   }
   py.runPython(BRIDGE);
   py.runPython(MPL_BRIDGE);
+  await loadTextbookModules();
   postMessage({ type: 'ready', version: py.version });
+}
+
+// Student files: the page keeps them and sends them with every run, because the
+// worker (and its file system) is replaced when a program runs too long.
+const WORK = '/home/pyodide/files';
+const MAX_FILE = 2 * 1024 * 1024;
+function filesIn(files) {
+  py.FS.mkdirTree(WORK);
+  for (const n of py.FS.readdir(WORK)) {
+    const p = WORK + '/' + n;
+    if (n !== '.' && n !== '..' && py.FS.isFile(py.FS.stat(p).mode)) py.FS.unlink(p);
+  }
+  for (const [n, bytes] of files || []) py.FS.writeFile(WORK + '/' + n, bytes);
+  py.globals.get('_files_prepare')(WORK);
+}
+function filesOut() {
+  const list = [];
+  for (const n of py.FS.readdir(WORK).sort()) {
+    const p = WORK + '/' + n;
+    if (n === '.' || n === '..' || n === '__pycache__') continue;
+    const st = py.FS.stat(p);
+    if (!py.FS.isFile(st.mode)) continue;
+    if (st.size > MAX_FILE) { postMessage({ type: 'out', kind: 'err', text: `${n} is larger than 2 MB, so it was not kept.\n` }); continue; }
+    list.push([n, py.FS.readFile(p)]);
+  }
+  return list;
 }
 
 self.onmessage = async (e) => {
@@ -221,9 +310,13 @@ self.onmessage = async (e) => {
   if (NEEDS_MPL.test(m.src)) { try { await py.loadPackage('matplotlib', quiet); } catch (err) { /* shows when it runs */ } }
   let state = 'error';
   try {
+    filesIn(m.files);
     py.globals.get('_mpl_prepare')();   // before run(), so matplotlib's slow first import doesn't use up the 5 seconds
     state = py.globals.get('run')(m.src, m.answers, m.seed);
-    if (state !== 'input') py.globals.get('_mpl_flush')();   // figures drawn without plt.show(), as in Jupyter
+    if (state !== 'input') {
+      py.globals.get('_mpl_flush')();   // figures drawn without plt.show(), as in Jupyter
+      postMessage({ type: 'files', files: filesOut() });
+    }
   } catch (err) {
     postMessage({ type: 'out', kind: 'err', text: String(err && err.message || err) + '\n' });
   }
@@ -239,6 +332,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
   const $ = id => document.getElementById(id);
   const code = $('code'), hl = $('hl'), gutter = $('gutter'), out = $('out'),
         runBtn = $('run'), status = $('status'), timing = $('timing');
+  let current = 'main.py';   // which tab the editor is showing
 
 
   // ---------- highlighting ----------
@@ -262,7 +356,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
     return html + esc(src.slice(last)) + '\n';
   }
   function refresh() {
-    hl.innerHTML = highlight(code.value);
+    hl.innerHTML = /\.py$/i.test(current) ? highlight(code.value) : esc(code.value) + '\n';
     const n = code.value.split('\n').length;
     let g = ''; for (let i = 1; i <= n; i++) g += i + '\n';
     gutter.textContent = g;
@@ -278,7 +372,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
   function replaceRange(start, end, text, selStart, selEnd) {
     code.setRangeText(text, start, end, 'end');
     if (selStart !== undefined) code.setSelectionRange(selStart, selEnd ?? selStart);
-    refresh(); updateCursor();
+    refresh(); updateCursor(); keepEdit();
   }
   code.addEventListener('keydown', e => {
     const v = code.value, s = code.selectionStart, en = code.selectionEnd;
@@ -312,7 +406,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
       }
     }
   });
-  code.addEventListener('input', () => { refresh(); updateCursor(); });
+  code.addEventListener('input', () => { refresh(); updateCursor(); keepEdit(); });
   ['keyup', 'click', 'select'].forEach(ev => code.addEventListener(ev, updateCursor));
 
 
@@ -355,7 +449,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
     const img = document.createElement('img');
     img.className = 'plot plot-img';
     img.alt = 'Chart from your program';
-    img.src = 'data:image/png;base64,' + b64;
+    img.src = 'data:image/svg+xml;base64,' + b64;
     img.onload = () => { out.scrollTop = out.scrollHeight; };
     out.append(img);
   }
@@ -371,7 +465,9 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
 
   // ---------- the Python worker ----------
   const LIMIT = 5; // seconds
-  const WORKER_URL = URL.createObjectURL(new Blob([document.getElementById('worker-src').textContent], { type: 'text/javascript' }));
+  // The worker runs from a blob: URL, so tell it where this page lives (for lib/ files).
+  const PAGE_BASE = new URL('.', location.href).href;
+  const WORKER_URL = URL.createObjectURL(new Blob(['self.PAGE_BASE = ' + JSON.stringify(PAGE_BASE) + ';\n' + document.getElementById('worker-src').textContent], { type: 'text/javascript' }));
   let worker = null, ready = false, timer = null, t0 = 0, clearOnNext = false;
 
   function startWorker(text) {
@@ -392,6 +488,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
       case 'out': maybeClear(); pyEmit(m.text, m.kind); break;
       case 'plot': maybeClear(); renderPlot(m.fig); break;
       case 'img': maybeClear(); renderImage(m.data); break;
+      case 'files': files.clear(); for (const [n, b] of m.files) files.set(n, b); renderFiles(); syncOpenTabs(); break;
       case 'done': clearTimeout(timer); maybeClear(); finish(m.state); break;
     }
   }
@@ -402,9 +499,129 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
   // When the program needs input it stops; after Enter it replays from the top with the answers.
   let session = null;
 
+  // ---------- files ----------
+  const files = new Map();   // name -> Uint8Array
+  const enc = new TextEncoder();
+  const decodeText = bytes => { try { const t = new TextDecoder('utf-8', { fatal: true }).decode(bytes); return t.includes('\0') ? null : t; } catch (e) { return null; } };
+  const fileList = $('file-list'), fileInput = $('file-input');
+  const MAX_FILE = 2 * 1024 * 1024;
+  const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+  // ---------- editor tabs ----------
+  let mainSrc = '';
+  const openTabs = [];        // file names open beside main.py
+  const tabsEl = $('tabs');
+  function keepEdit() {
+    if (current === 'main.py') mainSrc = code.value;
+    else if (files.has(current)) { files.set(current, enc.encode(code.value)); renderFiles(); }
+  }
+  function showTab(name) {
+    current = name;
+    code.value = name === 'main.py' ? mainSrc : (decodeText(files.get(name)) ?? '');
+    code.setSelectionRange(0, 0);
+    refresh(); updateCursor(); renderTabs();
+    $('editor').scrollTop = 0;
+  }
+  function openFile(name) {
+    if (!openTabs.includes(name)) openTabs.push(name);
+    showTab(name);
+    code.focus({ preventScroll: true });
+  }
+  function closeTab(name) {
+    const i = openTabs.indexOf(name);
+    if (i >= 0) openTabs.splice(i, 1);
+    if (current === name) showTab('main.py'); else renderTabs();
+  }
+  function renderTabs() {
+    tabsEl.innerHTML = '';
+    for (const name of ['main.py', ...openTabs]) {
+      const tab = document.createElement('span');
+      tab.className = 'tab' + (name === current ? ' active' : '');
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = name; b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(name === current));
+      if (name === 'main.py') b.title = 'Run always runs main.py';
+      b.addEventListener('click', () => { if (name !== current) showTab(name); });
+      tab.append(b);
+      if (name !== 'main.py') {
+        const x = document.createElement('button');
+        x.type = 'button'; x.className = 'close'; x.textContent = '×'; x.setAttribute('aria-label', 'Close ' + name);
+        x.addEventListener('click', () => closeTab(name));
+        tab.append(x);
+      }
+      tabsEl.append(tab);
+    }
+  }
+  // After a run, the program may have changed or deleted files that are open.
+  function syncOpenTabs() {
+    for (const name of [...openTabs]) if (!files.has(name) || decodeText(files.get(name)) === null) closeTab(name);
+    if (current !== 'main.py') {
+      const text = decodeText(files.get(current));
+      if (text !== code.value) {
+        const a = code.selectionStart, b = code.selectionEnd;
+        code.value = text; code.setSelectionRange(Math.min(a, text.length), Math.min(b, text.length));
+        refresh(); updateCursor();
+      }
+    }
+  }
+
+  function renderFiles() {
+    fileList.innerHTML = '';
+    if (!files.size) {
+      const li = document.createElement('li'); li.className = 'empty';
+      li.textContent = 'No files yet. Upload a .py module to import or a text file to open().';
+      fileList.append(li); return;
+    }
+    for (const [name, bytes] of [...files].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const li = document.createElement('li');
+      const nm = document.createElement('span'); nm.className = 'fname'; nm.textContent = name; nm.title = name;
+      const sz = document.createElement('span'); sz.className = 'fsize'; sz.textContent = fmtSize(bytes.length);
+      const dl = document.createElement('a'); dl.textContent = 'Download'; dl.href = '#';
+      dl.addEventListener('click', ev => {
+        ev.preventDefault();
+        const url = URL.createObjectURL(new Blob([bytes]));
+        const a = document.createElement('a'); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      const rm = document.createElement('button'); rm.type = 'button'; rm.className = 'link-btn'; rm.textContent = 'Remove';
+      rm.setAttribute('aria-label', 'Remove ' + name);
+      rm.addEventListener('click', () => { files.delete(name); closeTab(name); renderFiles(); });
+      const parts = [nm, sz];
+      if (decodeText(bytes) !== null) {
+        const ed = document.createElement('button'); ed.type = 'button'; ed.className = 'link-btn'; ed.textContent = 'Edit';
+        ed.setAttribute('aria-label', 'Edit ' + name);
+        ed.addEventListener('click', () => openFile(name));
+        parts.push(ed);
+      }
+      li.append(...parts, dl, rm); fileList.append(li);
+    }
+  }
+  $('upload').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async () => {
+    for (const f of fileInput.files) {
+      const name = f.name.replace(/^.*[\\/]/, '');
+      if (!name || name === '.' || name === '..') continue;
+      if (f.size > MAX_FILE) { alertFile(name + ' is larger than 2 MB.'); continue; }
+      files.set(name, new Uint8Array(await f.arrayBuffer()));
+    }
+    fileInput.value = '';
+    renderFiles(); syncOpenTabs();
+  });
+  function alertFile(text) { pyEmit(text + '\n', 'err'); }
+  $('new-file').addEventListener('click', () => {
+    const raw = window.prompt('Name for the new file (for example data.txt or helpers.py):', 'data.txt');
+    if (raw === null) return;
+    const name = raw.trim().replace(/^.*[\\/]/, '');
+    if (!name || name === '.' || name === '..' || name === 'main.py') { alertFile('Please choose a different file name.'); return; }
+    if (!files.has(name)) files.set(name, new Uint8Array(0));
+    renderFiles(); openFile(name);
+  });
+  renderFiles();
+
   function run() {
     if (!ready || runBtn.disabled) return;
-    session = { src: code.value, answers: [], seed: Math.floor(Math.random() * 2 ** 31) };
+    // Snapshot the files so replays after input() start from the same files each time.
+    keepEdit();
+    session = { src: mainSrc, answers: [], seed: Math.floor(Math.random() * 2 ** 31), files: [...files] };
     timing.textContent = '';
     out.innerHTML = '';
     execute();
@@ -413,7 +630,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
   function execute() {
     runBtn.disabled = true; setBusy('Running…');
     clearOnNext = true;
-    worker.postMessage({ type: 'run', src: session.src, answers: session.answers.slice(), seed: session.seed });
+    worker.postMessage({ type: 'run', src: session.src, answers: session.answers.slice(), seed: session.seed, files: session.files });
   }
 
   function finish(state) {
@@ -474,7 +691,7 @@ boot().catch(err => postMessage({ type: 'fail', text: String(err && err.message 
 
   // ---------- boot ----------
   code.value = '';
-  refresh();
+  showTab('main.py');
   startWorker('Loading Python…');
 })();
 </script>
